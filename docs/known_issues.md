@@ -1,0 +1,51 @@
+# known_issues — gdelt (ce que l'aval doit gérer)
+
+1. **Biais de couverture médiatique (majeur — crucial pour M3).** GDELT mesure ce
+   dont la **presse mondiale parle**, pas ce qui se passe réellement. `NumMentions`,
+   `NumSources`, `AvgTone` sont un **signal de couverture** : sur-représentation des
+   pays et langues sur-couverts (anglophone en tête), pics artificiels sur les gros
+   sujets, silence sur les zones peu médiatisées. Toute cible ML (volume de conflits,
+   escalade, ton par pays) doit être cadrée comme **« intensité de couverture »**,
+   jamais comme fait avéré. Ne pas utiliser GDELT comme vérité terrain.
+
+2. **~61 colonnes SANS en-tête (le grand piège).** Le CSV brut est illisible sans le
+   codebook CAMEO. Les noms sont assignés explicitement (`GDELT_COLUMNS`,
+   61 colonnes exactement). Un décalage d'une colonne corrompt silencieusement tout
+   le jeu — d'où l'`assert len == 61`.
+
+3. **`SQLDATE` (date événement) ≠ `DATEADDED` (date d'ingestion).** Dans un même lot
+   15 min, les `SQLDATE` s'étalent sur des mois voire des années (événements anciens
+   re-mentionnés), alors que `DATEADDED` est constant. On **partitionne sur
+   `DATEADDED`** (partition propre, idempotente). Pour l'analyse temporelle des
+   événements, re-partitionner sur `SQLDATE` en aval — et attention au mélange des
+   deux axes de temps.
+
+4. **Codes acteur souvent vides.** Une part significative des lignes ont
+   `Actor1CountryCode` nul (acteur non résolu par GDELT). Prévoir le traitement des
+   nuls avant toute agrégation par pays ; ne pas confondre « pas d'acteur » et
+   « acteur = monde ».
+
+5. **Deux systèmes de codes pays.** Les acteurs utilisent le code **CAMEO 3 lettres**
+   (`USA`, `RUS`), la géo d'action le code **FIPS 2 lettres** (`US`, `RS`). Ne jamais
+   joindre `Actor*CountryCode` et `ActionGeo_CountryCode` sans table de correspondance.
+
+6. **Débit public limité + discipline coût BigQuery.** Le flux CSV est plafonné à
+   **1 requête / 5 s** (respecté ici via `net.RateLimiter(min_interval=5)`). Pour
+   l'historique complet, passer par BigQuery `gdelt-bq.gdeltv2` **borné par date**
+   (jamais `SELECT *` : la table fait plusieurs To, le coût explose vite). L'API DOC
+   ne couvre qu'une fenêtre glissante ~3 mois.
+
+## Notes de robustesse du pipeline
+- **Flux vivant, sans clé.** `lastupdate.txt` change toutes les 15 min : le nombre de
+  lignes et la période varient d'une exécution à l'autre (source « vivante » au sens
+  du contrat §6). Deux runs ne sont pas bit-à-bit identiques.
+- **Repli synthétique.** Si le flux est injoignable (`--offline` ou coupure réseau),
+  le pipeline génère un échantillon **SYNTHÉTIQUE clairement étiqueté** au bon schéma,
+  et le `MANIFEST.notes` le signale (préfixe « ⚠ ÉCHANTILLON SYNTHÉTIQUE »). Ne jamais
+  confondre avec des données GDELT réelles.
+- **Licence.** GDELT est libre d'usage avec **attribution** (« The GDELT Project »).
+
+## État actuel de ce dépôt
+- Le run de test réalisé jusqu'ici (`ingestion/sample_output/`) a été fait en mode
+  `--offline` : c'est un échantillon **synthétique**, pas du vrai GDELT. Un run réel
+  (sans `--offline`) doit être relancé vers `data/raw/gdelt/` avant la fin de M1.

@@ -45,7 +45,7 @@ from pathlib import Path
 
 import pandas as pd
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "src"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from filrouge import manifest, net, writers  # noqa: E402
 
 # Point d'entrée du flux temps réel : liste du dernier lot (3 lignes export /
