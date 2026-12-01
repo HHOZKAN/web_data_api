@@ -30,20 +30,23 @@ discipline coût stricte (jamais SELECT *, toujours borné par date). Voir READM
 Ici on ingère UN lot temps réel — suffisant pour démontrer le pipeline de bout
 en bout.
 
-Lancement :
-    python ingest_gdelt.py --limit 5000
-    python ingest_gdelt.py --offline        # échantillon synthétique (hors ligne)
+Lancement (depuis la racine du dépôt) :
+    python ingestion/ingest_gdelt.py --limit 5000
+    python ingestion/ingest_gdelt.py --offline   # échantillon synthétique (hors ligne)
 """
 from __future__ import annotations
 
 import argparse
 import csv
 import io
+import re
 import sys
 import zipfile
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
+import requests
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from filrouge import manifest, net, writers  # noqa: E402
@@ -134,13 +137,37 @@ def resolve_export_url(limiter: net.RateLimiter) -> str:
 
     Chaque ligne vaut « taille hash URL » ; on retient celle de l'export
     (les deux autres = mentions et gkg).
+
+    Piège connu : le fichier export.CSV.zip du tout dernier lot est parfois
+    publié quelques minutes après que lastupdate.txt l'annonce (mentions/gkg
+    arrivent en premier). On recule alors par pas de 15 min jusqu'à trouver
+    un lot déjà disponible, plutôt que d'échouer sur le lot le plus récent.
     """
     text = net.get(LASTUPDATE, limiter=limiter).text
+    url = None
     for line in text.splitlines():
         parts = line.split()
         if parts and parts[-1].endswith(".export.CSV.zip"):
-            return parts[-1]
-    raise RuntimeError("Aucune URL export.CSV.zip trouvée dans lastupdate.txt")
+            url = parts[-1]
+            break
+    if url is None:
+        raise RuntimeError("Aucune URL export.CSV.zip trouvée dans lastupdate.txt")
+
+    match = re.search(r"/(\d{14})\.export\.CSV\.zip$", url)
+    if not match:
+        return url
+    ts = datetime.strptime(match.group(1), "%Y%m%d%H%M%S")
+    for step in range(6):  # jusqu'à 90 min en arrière
+        candidate = url.replace(
+            match.group(1), (ts - timedelta(minutes=15 * step)).strftime("%Y%m%d%H%M%S")
+        )
+        limiter.wait()
+        try:
+            if requests.head(candidate, timeout=15, allow_redirects=True).status_code == 200:
+                return candidate
+        except requests.RequestException:
+            continue
+    return url
 
 
 def fetch_export(url: str, limiter: net.RateLimiter, limit: int) -> pd.DataFrame:
@@ -239,15 +266,21 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--limit", type=int, default=5000,
                     help="nb max de lignes lues dans le lot (démonstration)")
-    ap.add_argument("--out", default=str(Path(__file__).parent / "sample_output"))
-    ap.add_argument("--extracted-at", default="2026-09-15T14:03:22Z",
-                    help="horodatage d'extraction (UTC) inscrit au MANIFEST")
+    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "data"),
+                    help="racine data/ (contrat §1) : écrit <out>/raw/gdelt/ et <out>/sample/")
+    ap.add_argument("--extracted-at", default=None,
+                    help="horodatage d'extraction (UTC) inscrit au MANIFEST ; "
+                         "par défaut l'heure courante")
     ap.add_argument("--offline", action="store_true",
                     help="force l'échantillon synthétique (pas d'accès réseau)")
     args = ap.parse_args()
+    if args.extracted_at is None:
+        args.extracted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
     out_base = Path(args.out)
     raw_dir = out_base / "raw" / "gdelt"
+    sample_dir = out_base / "sample"
+    repo_root = Path(__file__).resolve().parents[1]
 
     # Débit public GDELT = 1 requête / 5 s -> RateLimiter(min_interval=5).
     limiter = net.RateLimiter(min_interval=5)
@@ -269,7 +302,8 @@ def main() -> None:
         df = build_synthetic()
 
     writers.write_parquet_partitioned(df, raw_dir, ["year", "month", "day"])
-    df.head(1000).to_parquet(out_base / "gdelt_sample.parquet", index=False)
+    sample_dir.mkdir(parents=True, exist_ok=True)
+    df.head(1000).to_parquet(sample_dir / "gdelt_sample.parquet", index=False)
 
     dates = df["dateadded_utc"].dropna()
     notes = (
@@ -294,7 +328,7 @@ def main() -> None:
         known_issues_count=6,
         notes=notes,
     )
-    manifest.write_manifest(man, out_base)
+    manifest.write_manifest(man, repo_root)
 
     tag = "SYNTHÉTIQUE" if synthetic else "RÉEL"
     print(f"[OK · {tag}] {len(df)} événements -> {raw_dir}")

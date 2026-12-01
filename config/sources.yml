@@ -1,0 +1,19 @@
+# Paramètres d'ingestion — AUCUN secret ici (les clés passent par .env).
+
+subject_code: "E"
+source: "gdelt"
+
+# GDELT 2.0 n'a pas de clé API : le flux temps réel (lastupdate.txt) sert le lot
+# courant (rafraîchi toutes les 15 min). Il n'y a donc pas de fenêtre de dates
+# classique à demander à la source — ces deux champs documentent la période
+# couverte par le dernier run (voir MANIFEST.json), pas une requête.
+date_from: "2026-09-15"
+date_to:   "2026-09-15"
+
+# Où écrire (conforme au contrat : data/raw/<source>/)
+output_dir: "data/raw/gdelt"
+
+gdelt:
+  table: "events"          # events | mentions | gkg
+  limit: 5000              # nb de lignes max du lot temps réel ingéré
+  offline: false            # true = repli synthétique (pas d'accès réseau)

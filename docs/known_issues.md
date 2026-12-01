@@ -46,6 +46,10 @@
 - **Licence.** GDELT est libre d'usage avec **attribution** (« The GDELT Project »).
 
 ## État actuel de ce dépôt
-- Le run de test réalisé jusqu'ici (`ingestion/sample_output/`) a été fait en mode
-  `--offline` : c'est un échantillon **synthétique**, pas du vrai GDELT. Un run réel
-  (sans `--offline`) doit être relancé vers `data/raw/gdelt/` avant la fin de M1.
+- `data/raw/gdelt/` contient un run **réel** (2026-12-01, 1 421 événements, lot
+  `DATEADDED` 10:30 UTC) — voir `MANIFEST.json` à la racine.
+- Piège rencontré en pratique : le fichier `*.export.CSV.zip` du **tout dernier**
+  lot annoncé par `lastupdate.txt` est parfois publié plusieurs minutes après que
+  `mentions`/`gkg` le soient déjà (404 temporaire). `resolve_export_url` recule
+  alors par pas de 15 min jusqu'à trouver un lot déjà disponible, plutôt que de
+  basculer sur l'échantillon synthétique dès le premier échec.

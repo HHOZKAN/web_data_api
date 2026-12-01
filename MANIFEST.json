@@ -1,0 +1,17 @@
+{
+  "source": "gdelt",
+  "subject_code": "E",
+  "extracted_at_utc": "2026-12-01T11:16:37Z",
+  "date_range": {
+    "from": "2026-12-01",
+    "to": "2026-12-01"
+  },
+  "partition_scheme": "year/month/day",
+  "record_count": 1421,
+  "file_count": 1,
+  "total_bytes": 54474,
+  "schema_version": "1.0",
+  "ingestion_commit": "1b4c30f",
+  "known_issues_count": 6,
+  "notes": "Lot temps réel GDELT 2.0 Event (rafraîchi toutes les 15 min, sans clé). Partition sur DATEADDED (instant d'ingestion) ; SQLDATE = date événement, conservée en colonne. NumMentions/AvgTone = SIGNAL DE COUVERTURE médiatique, PAS vérité terrain. Historique complet -> BigQuery gdelt-bq.gdeltv2 (borné, jamais SELECT *)."
+}

@@ -25,16 +25,12 @@ Le fichier brut GDELT compte **~61 colonnes TAB-séparées SANS en-tête** (code
 | `month` | int64 | — | non | `7` | Mois d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
 | `day` | int64 | — | non | `15` | Jour d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
 
-## Notes de volumétrie
-> ⚠ À remplir avec les chiffres du **run réel** (sans `--offline`) une fois le
-> pipeline pointé vers `data/raw/gdelt/` — voir `MANIFEST.json` généré par ce run.
-> Le seul run disponible pour l'instant (`ingestion/sample_output/`) est un
-> échantillon **synthétique** (mode `--offline`), non représentatif.
-
-- Lignes ingérées : _(à compléter depuis `MANIFEST.json`)_
-- Période d'**ingestion** (partition) : _(à compléter)_
-- Étendue des **dates d'événement** (`SQLDATE`) dans ce lot : _(à compléter)_
-- Taille : _(à compléter)_
+## Notes de volumétrie (run réel du 2026-12-01)
+- Lignes ingérées : **1 421** (un seul lot temps réel de 15 min, `--limit 5000`)
+- Période d'**ingestion** (partition) : **2026-12-01**, lot `DATEADDED = 2026-12-01 10:30:00 UTC` (partition `year=2026/month=12/day=1`)
+- Étendue des **dates d'événement** (`SQLDATE`) dans ce lot : **2025-12-01 → 2026-12-01**
+- Taille : ~53 Ko (Parquet snappy, 1 fichier)
+- Voir `MANIFEST.json` (racine du dépôt) pour la carte d'identité complète de ce run.
 - Volume **cible** (échelle M2) : **100 M+ événements** (depuis 2015) + **300 M+ mentions**, base GKG de **plusieurs To** — via BigQuery `gdelt-bq.gdeltv2`
 
 ## Conventions

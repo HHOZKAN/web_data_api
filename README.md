@@ -9,16 +9,18 @@ Pipeline d'ingestion du sujet **E — GDELT 2.0 Event Database**, conforme au
 python -m venv .venv && source .venv/bin/activate   # Windows : .venv\Scripts\activate
 pip install -r requirements.txt
 
-python ingestion/ingest_gdelt.py --limit 5000 --out data/raw/gdelt
+python ingestion/ingest_gdelt.py --limit 5000
 ```
 
+Écrit directement `data/raw/gdelt/` (partitionné `year=/month=/day=`), `data/sample/`
+(échantillon versionné) et `MANIFEST.json` à la racine — conforme au contrat.
 Aucune clé requise (flux CSV public GDELT, licence libre avec attribution — voir
 [DATA_LICENSES.md](DATA_LICENSES.md)). Mode hors ligne (pas d'accès réseau) :
 ajouter `--offline` pour générer un échantillon **synthétique** clairement étiqueté.
 
-> ⚠ `config/sources.yml` documente les paramètres du sujet (subject_code, fenêtre,
-> dossier de sortie) mais n'est pas encore lu par `ingest_gdelt.py`, qui prend pour
-> l'instant ses paramètres en ligne de commande (`--limit`, `--out`, `--offline`).
+> ⚠ `config/sources.yml` documente les paramètres du sujet (subject_code, fenêtre)
+> mais n'est pas encore lu par `ingest_gdelt.py`, qui prend pour l'instant ses
+> paramètres en ligne de commande (`--limit`, `--out`, `--offline`).
 
 ## Contenu
 
