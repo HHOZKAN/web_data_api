@@ -1,0 +1,10 @@
+# Dépendances communes de l'étape M1 (Sourcing).
+# Les équipes ajoutent ce dont leur sujet a besoin (voir requirements par exemple).
+requests>=2.31
+pandas>=2.0
+pyarrow>=14.0        # écriture/lecture Parquet
+PyYAML>=6.0          # lecture de config/sources.yml
+
+# Selon le sujet (décommenter au besoin) :
+# boto3>=1.34               # OpenAQ : archive S3 publique
+# google-cloud-bigquery>=3  # Hacker News / GH Archive / GDELT : amorçage BigQuery
