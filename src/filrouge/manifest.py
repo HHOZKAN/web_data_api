@@ -13,9 +13,12 @@ from typing import Any
 
 def _git_commit(default: str = "unknown") -> str:
     try:
+        # cwd = racine du dépôt : le commit est trouvé quel que soit le dossier
+        # depuis lequel on lance le pipeline.
         out = subprocess.run(
             ["git", "rev-parse", "--short", "HEAD"],
             capture_output=True, text=True, timeout=5,
+            cwd=Path(__file__).resolve().parents[2],
         )
         return out.stdout.strip() or default
     except Exception:

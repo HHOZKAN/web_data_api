@@ -24,10 +24,14 @@ def write_parquet_partitioned(
     partition_cols: list[str],
     *,
     compression: str = "snappy",
+    max_rows_per_file: int | None = None,
 ) -> list[Path]:
     """Écrit `df` en Parquet partitionné sous `out_dir/col=val/…/part-*.parquet`.
 
-    Remplace proprement les partitions concernées (idempotence). Renvoie la liste
+    Remplace proprement les partitions concernées (idempotence). Si
+    `max_rows_per_file` est donné, chaque partition est découpée en fichiers
+    numérotés part-00000, part-00001… de `max_rows_per_file` lignes au plus
+    (contrat §2 : numérotation au sein de chaque partition). Renvoie la liste
     des fichiers écrits.
     """
     out_dir = Path(out_dir)
@@ -46,11 +50,14 @@ def write_parquet_partitioned(
         if sub.exists():
             shutil.rmtree(sub)  # remplace la partition -> idempotent
         sub.mkdir(parents=True, exist_ok=True)
-        path = sub / "part-00000.parquet"
-        group.drop(columns=partition_cols).to_parquet(
-            path, compression=compression, index=False
-        )
-        written.append(path)
+        group = group.drop(columns=partition_cols)
+        chunk = max_rows_per_file or len(group)
+        for i, start in enumerate(range(0, len(group), chunk)):
+            path = sub / f"part-{i:05d}.parquet"
+            group.iloc[start:start + chunk].to_parquet(
+                path, compression=compression, index=False
+            )
+            written.append(path)
     return written
 
 

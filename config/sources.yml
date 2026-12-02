@@ -1,19 +1,22 @@
 # Paramètres d'ingestion — AUCUN secret ici (les clés passent par .env).
+# Lu par : python ingestion/ingest_gdelt.py --config config/sources.yml
+# Une option passée en ligne de commande (--start, --days…) prime sur ce fichier.
 
 subject_code: "E"
 source: "gdelt"
 
-# GDELT 2.0 n'a pas de clé API : le flux temps réel (lastupdate.txt) sert le lot
-# courant (rafraîchi toutes les 15 min). Il n'y a donc pas de fenêtre de dates
-# classique à demander à la source — ces deux champs documentent la période
-# couverte par le dernier run (voir MANIFEST.json), pas une requête.
-date_from: "2026-09-15"
-date_to:   "2026-09-15"
+# GDELT 2.0 n'a pas de clé API : chaque lot de 15 min est un fichier public dont
+# l'URL se déduit de son horodatage. Fenêtre figée (jours UTC complets, bornes
+# incluses) -> deux runs produisent le même lot (contrat §6).
+date_from: "2026-10-16"
+date_to:   "2026-10-19"
 
-# Où écrire (conforme au contrat : data/raw/<source>/)
+# Où écrire (conforme au contrat : data/raw/<source>/). L'échantillon va dans
+# data/sample/ et le MANIFEST.json à la racine du dépôt.
 output_dir: "data/raw/gdelt"
 
 gdelt:
-  table: "events"          # events | mentions | gkg
-  limit: 5000              # nb de lignes max du lot temps réel ingéré
-  offline: false            # true = repli synthétique (pas d'accès réseau)
+  table: "events"          # seule la table events est ingérée (mentions / gkg : non implémentées)
+  limit: 5000              # nb de lignes max lues par lot de 15 min
+  max_rows_per_file: 30000 # taille max d'un part-0000N.parquet dans une partition
+  offline: false           # true = repli synthétique (pas d'accès réseau)

@@ -1,40 +1,78 @@
 # Dictionnaire de données — `gdelt`
 
-**Source :** GDELT 2.0 Event Database (flux CSV temps réel, sans clé) · **Code sujet :** E · **Format :** Parquet · **Partition :** `year/month/day`
+> Une ligne par champ de la sortie `data/raw/gdelt/`. Avec le `MANIFEST.json`, ce
+> document doit suffire à M2 pour travailler **sans lire le code d'ingestion**
+> (contrat M1 → M2, §4).
 
-Le fichier brut GDELT compte **~61 colonnes TAB-séparées SANS en-tête** (codebook CAMEO). On les nomme explicitement à l'ingestion (voir `GDELT_COLUMNS` dans `ingestion/ingest_gdelt.py`), puis on ne conserve que le sous-ensemble clé ci-dessous.
+**Source :** GDELT 2.0 Event Database (fichiers CSV publics, lots de 15 min, sans clé) · **Code sujet :** E · **Format :** Parquet (snappy) · **Partition :** `year/month/day` (sur `DATEADDED`) · **Fenêtre ingérée :** du **16 au 19 octobre 2026** (4 jours UTC complets, figée)
+
+Le fichier brut GDELT compte **61 colonnes TAB-séparées SANS en-tête** (codebook CAMEO). Elles sont nommées explicitement à l'ingestion (`GDELT_COLUMNS` dans `ingestion/ingest_gdelt.py`), puis seul le sous-ensemble clé ci-dessous est conservé et typé.
+
+## Champs
+
+Taux de nuls et distributions mesurés sur le lot ingéré (365 707 lignes, run du 2026-12-02).
 
 | Champ | Type | Unité | Nullable | Exemple | Description | Particularité / piège source |
 |---|---|---|---|---|---|---|
-| `GLOBALEVENTID` | int64 | — | non | `1313734346` | Identifiant unique de l'événement | Monotone croissant ≈ ordre d'ajout au flux |
-| `SQLDATE` | int64 | date `YYYYMMDD` | non | `20250715` | Date de l'**événement** | ⚠ ≠ date d'ingestion ; remonte souvent à des mois/années (re-mentions) |
-| `Actor1CountryCode` | string | code CAMEO 3 l. | oui | `USA` | Pays de l'acteur 1 | **Souvent vide** : acteur non résolu |
-| `Actor2CountryCode` | string | code CAMEO 3 l. | oui | `RUS` | Pays de l'acteur 2 | Idem : fréquemment nul |
-| `EventCode` | string | code CAMEO | oui | `190` | Type d'action (CAMEO) | **String** : les zéros de tête sont signifiants (`010` ≠ `10`) |
-| `QuadClass` | int64 | 1–4 | oui | `4` | 1=coop. verbale · 2=coop. matérielle · 3=conflit verbal · 4=conflit matériel | Agrégat grossier du `EventCode` |
-| `GoldsteinScale` | float64 | [-10, +10] | oui | `-5.0` | Impact théorique de l'action sur la stabilité du pays | Barème **fixe par type d'action**, pas une mesure d'intensité réelle |
-| `NumMentions` | int64 | nb mentions | oui | `10` | Nb de mentions de l'événement dans le lot | ⚠ **Signal de COUVERTURE**, pas d'importance réelle |
-| `AvgTone` | float64 | [-100, +100] | oui | `-5.6213` | Ton moyen des articles citant l'événement | ⚠ Sentiment de la **presse**, biais linguistique/géographique |
-| `ActionGeo_CountryCode` | string | code FIPS 2 l. | oui | `US` | Pays du lieu de l'action | Code **FIPS** (2 lettres) ≠ code acteur CAMEO (3 lettres) |
-| `ActionGeo_Lat` | float64 | degrés | oui | `44.6074` | Latitude du lieu d'action | Nul si lieu non géocodé |
-| `ActionGeo_Long` | float64 | degrés | oui | `-69.3977` | Longitude du lieu d'action | Nul si lieu non géocodé |
-| `DATEADDED` | int64 | `YYYYMMDDHHMMSS` | non | `20260715143000` | Instant d'**ajout au flux** (UTC) | La date « temps réel » ; base de la partition |
-| `SOURCEURL` | string | URL | oui | `https://…` | URL de l'article source | Une seule URL même si plusieurs sources |
-| `dateadded_utc` | timestamp (UTC) | — | non | `2026-07-15T14:30:00Z` | `DATEADDED` converti en timestamp UTC | Dérivé (contrat §2 : type timestamp, UTC) |
-| `year` | int64 | — | non | `2026` | Année d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
-| `month` | int64 | — | non | `7` | Mois d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
-| `day` | int64 | — | non | `15` | Jour d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
+| `GLOBALEVENTID` | int64 | — | non | `1335255174` | Identifiant unique de l'événement | Croissant ≈ ordre d'ajout au flux. Aucun doublon dans le lot. |
+| `SQLDATE` | int64 | date `YYYYMMDD` | non | `20261017` | Date de l'**événement** décrit | ⚠ ≠ date d'ingestion : s'étale du **2016-10-18 au 2026-10-19** (événements anciens re-mentionnés par la presse). Entier brut, pas un type date. |
+| `Actor1CountryCode` | string | code CAMEO 3 lettres | oui (**43,7 %**) | `GBR` | Pays de l'acteur 1 (l'initiateur de l'action) | Nul = acteur non rattaché à un pays, **pas** « monde ». |
+| `Actor2CountryCode` | string | code CAMEO 3 lettres | oui (**55,9 %**) | `AUS` | Pays de l'acteur 2 (la cible de l'action) | Encore plus souvent nul que l'acteur 1 (action sans cible identifiée). |
+| `EventCode` | string | code CAMEO | non | `070` | Type d'action selon la taxonomie CAMEO (ex. `010` = déclaration, `042` = visite, `190` = usage de la force) | **Chaîne**, jamais entier : les zéros de tête comptent (`010` ≠ `10`). 3 chiffres (96,9 %) ou 4 chiffres (sous-code, 3,1 %). |
+| `QuadClass` | int64 | catégorie 1–4 | non | `2` | Grande classe de l'action : 1 = coopération verbale · 2 = coopération matérielle · 3 = conflit verbal · 4 = conflit matériel | Agrégat grossier d'`EventCode`. Très déséquilibré : 1 = **61,7 %**, 2 = 11,0 %, 3 = 13,9 %, 4 = 13,5 %. |
+| `GoldsteinScale` | float64 | score [-10, +10] | oui (aucun nul sur ce lot, rare dans la source) | `7.0` | Impact théorique de ce type d'action sur la stabilité d'un pays | Valeur **fixe par `EventCode`** (barème), pas une mesure de l'intensité réelle de l'événement. |
+| `NumMentions` | int64 | nb de mentions | non | `4` | Nombre de mentions de l'événement dans les articles du lot où il est apparu | ⚠ **Signal de couverture médiatique**, pas d'importance réelle. Très asymétrique : médiane 4, 99ᵉ centile 18, max 222. |
+| `AvgTone` | float64 | score [-100, +100] | non | `-1.62` | Ton moyen des articles qui mentionnent l'événement (négatif = ton négatif) | ⚠ Sentiment de la **presse**, biaisé (langue, pays sur-couverts). Observé entre -38,9 et +28,6. |
+| `ActionGeo_CountryCode` | string | code **FIPS** 2 lettres | oui (**2,6 %**) | `RP` (Philippines) | Pays du lieu où l'action se déroule | ⚠ **FIPS ≠ CAMEO** : ne jamais joindre avec `Actor*CountryCode` sans table de correspondance (`RP` FIPS = `PHL` CAMEO). |
+| `ActionGeo_Lat` | float64 | degrés décimaux (WGS84) | oui (**2,6 %**) | `16.45` | Latitude du lieu de l'action | Nul si lieu non géocodé. Précision variable : centroïde du pays si seul le pays est connu. |
+| `ActionGeo_Long` | float64 | degrés décimaux (WGS84) | oui (**2,6 %**) | `120.55` | Longitude du lieu de l'action | Idem latitude. |
+| `DATEADDED` | int64 | `YYYYMMDDHHMMSS` (UTC) | non | `20261017034500` | Instant d'**ajout au flux GDELT** (= horodatage du lot de 15 min) | Base de la partition. Toujours un multiple de 15 min, ici de `20261016000000` à `20261019234500`. Entier brut gardé pour traçabilité. |
+| `SOURCEURL` | string | URL | non | `https://islandsbusiness.com/news-break/…` | URL d'un article ayant rapporté l'événement | Une seule URL par événement même s'il y a plusieurs sources. **81 % de valeurs répétées** : un article génère plusieurs événements (68 876 URL distinctes). |
+| `dateadded_utc` | timestamp (UTC) | — | non | `2026-10-17T03:45:00Z` | `DATEADDED` converti en vrai timestamp UTC | Colonne dérivée (contrat §2 : horodatage typé, en UTC). **C'est la colonne à utiliser** pour toute analyse temporelle de l'ingestion. |
+| `year` | int (clé de partition) | — | non | `2026` | Année d'ajout au flux | ⚠ **Absente des fichiers** : portée par le nom de dossier `year=…`. Reconstruite à la lecture du dossier entier (pandas/pyarrow la typent en `category`, à recaster en entier si besoin). |
+| `month` | int (clé de partition) | — | non | `10` | Mois d'ajout au flux | Idem `year` (dossier `month=…`, sans zéro initial). |
+| `day` | int (clé de partition) | — | non | `17` | Jour d'ajout au flux | Idem `year` (dossier `day=…`, sans zéro initial). Valeurs : 16, 17, 18, 19. |
 
-## Notes de volumétrie (run réel du 2026-12-01)
-- Lignes ingérées : **1 421** (un seul lot temps réel de 15 min, `--limit 5000`)
-- Période d'**ingestion** (partition) : **2026-12-01**, lot `DATEADDED = 2026-12-01 10:30:00 UTC` (partition `year=2026/month=12/day=1`)
-- Étendue des **dates d'événement** (`SQLDATE`) dans ce lot : **2025-12-01 → 2026-12-01**
-- Taille : ~53 Ko (Parquet snappy, 1 fichier)
-- Voir `MANIFEST.json` (racine du dépôt) pour la carte d'identité complète de ce run.
-- Volume **cible** (échelle M2) : **100 M+ événements** (depuis 2015) + **300 M+ mentions**, base GKG de **plusieurs To** — via BigQuery `gdelt-bq.gdeltv2`
+## Organisation des fichiers
+
+```
+data/raw/gdelt/year=2026/month=10/day=16/part-00000.parquet … part-00003.parquet
+                                 /day=17/part-00000.parquet … part-00002.parquet
+                                 /day=18/part-00000.parquet … part-00002.parquet
+                                 /day=19/part-00000.parquet … part-00003.parquet
+```
+
+- **Une partition = un jour UTC de `DATEADDED`** (96 lots de 15 min, de 00:00 à 23:45).
+- Dans chaque jour, les fichiers `part-00000`, `part-00001`… contiennent **30 000 lignes maximum**, dans l'ordre chronologique des lots (ex. `day=16/part-00000` couvre 00:00 → 06:45). Un lot peut être à cheval sur deux fichiers : toujours lire le **dossier entier** (`pd.read_parquet("data/raw/gdelt")` ou `spark.read.parquet(...)`), jamais un fichier isolé.
+- Une ré-exécution **remplace** entièrement la partition du jour réécrit (pas de doublons). La fenêtre étant figée, deux runs produisent le même lot.
+
+## Échantillon versionné
+
+| Fichier | Contenu |
+|---|---|
+| `data/sample/gdelt_sample.parquet` | **1 000 lignes tirées au hasard** sur toute la fenêtre (graine fixe `random_state=42`, identique d'un run à l'autre), triées par `DATEADDED`. Réparties sur les 4 jours : 303 / 216 / 192 / 289. Même schéma que les données brutes, **plus** les colonnes `year`, `month`, `day` stockées en clair. |
+| `data/sample/gdelt_sample.csv` | Le même échantillon en CSV (UTF-8, séparateur `,`, **première ligne = noms des colonnes**, `dateadded_utc` en ISO 8601). ⚠ Relire avec `pd.read_csv(..., dtype={"EventCode": str})` pour garder les zéros de tête. |
+
+## Notes de volumétrie
+
+| | Valeur |
+|---|---|
+| Lots ingérés | **384 / 384** (4 jours × 96), **aucun manquant** |
+| Nombre de lignes | **365 707** |
+| Par jour | 16/10 (ven.) = 117 540 · 17/10 (sam.) = 71 409 · 18/10 (dim.) = 64 476 · 19/10 (lun.) = 112 282 — le week-end est ~40 % plus creux |
+| Par lot de 15 min | de 287 à 2 540 lignes |
+| Période d'**ingestion** (`DATEADDED`) | du 2026-10-16 00:00 au 2026-10-19 23:45 UTC |
+| Période des **événements** (`SQLDATE`) | du 2016-10-18 au 2026-10-19 |
+| Taille sur disque | **~11,4 Mo** (14 fichiers Parquet snappy, ~31 octets / ligne, ~2,8 Mo / jour) |
+| Volume **cible** (échelle M2) | **100 M+ événements** depuis le 19/02/2015 (+ 300 M+ mentions, base GKG de plusieurs To), via BigQuery `gdelt-bq.gdeltv2` avec requêtes bornées par date (jamais `SELECT *`) |
+
+Voir `MANIFEST.json` (racine du dépôt) pour la carte d'identité complète de ce run.
 
 ## Conventions
-- Horodatages en **UTC**. `dateadded_utc` est la seule colonne timestamp typée ; `SQLDATE`/`DATEADDED` restent des entiers bruts pour traçabilité.
-- **Partition sur `DATEADDED`** (instant d'ingestion), pas sur `SQLDATE` : un lot 15 min tient alors dans une partition propre et idempotente. Pour une analyse par date d'événement, re-partitionner sur `SQLDATE` en aval.
-- `NumMentions` / `AvgTone` / `GoldsteinScale` sont des **signaux de couverture médiatique**, jamais une vérité terrain (voir `known_issues.md`, point 1 — crucial pour M3).
-- `EventCode` reste une **chaîne** (codebook CAMEO) : ne jamais le caster en entier.
+
+- Tous les horodatages sont en **UTC**. `dateadded_utc` est la seule colonne timestamp typée ; `SQLDATE` et `DATEADDED` restent des entiers bruts pour traçabilité.
+- Valeurs manquantes = `null`. Aucune valeur sentinelle (`0`, `-1`, `""`) n'est utilisée.
+- **Deux axes de temps à ne pas confondre** : `DATEADDED` / `dateadded_utc` (quand GDELT l'a vu) et `SQLDATE` (quand l'événement a eu lieu). La partition et toute découpe train/test se font sur `DATEADDED`. Pour une analyse par date d'événement, re-partitionner sur `SQLDATE` en aval.
+- `NumMentions`, `AvgTone` et `GoldsteinScale` sont des **signaux de couverture médiatique**, jamais une vérité terrain (voir `known_issues.md`, point 1, crucial pour M3).
+- `EventCode` reste une **chaîne** : ne jamais le caster en entier.
+- Licence : libre d'usage avec attribution **« The GDELT Project »**.

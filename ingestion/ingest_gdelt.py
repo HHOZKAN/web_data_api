@@ -8,7 +8,8 @@ du fil rouge :
   - assimile le codebook CAMEO : ~61 colonnes TAB-séparées SANS EN-TÊTE, qu'on
     nomme explicitement (le grand piège de cette source) ;
   - respecte le débit public de 1 requête / 5 s via net.RateLimiter(min_interval=5) ;
-  - construit un DataFrame typé, horodatage en UTC, partitionné year/month/day ;
+  - construit un DataFrame typé, horodatage en UTC, partitionné year/month/day
+    (chaque jour découpé en part-00000, part-00001… via max_rows_per_file) ;
   - écrit Parquet partitionné + échantillon + MANIFEST.
 
 ⚠ Piège pédagogique central (à transmettre en M3) : GDELT mesure la COUVERTURE
@@ -27,11 +28,13 @@ se fragmenterait sur des mois. On partitionne donc sur DATEADDED (voir plus bas)
 Amorçage de l'historique complet (100 M+ événements depuis 2015, base GKG de
 plusieurs To) : via le dataset public BigQuery `gdelt-bq.gdeltv2` — avec
 discipline coût stricte (jamais SELECT *, toujours borné par date). Voir README.
-Ici on ingère UN lot temps réel — suffisant pour démontrer le pipeline de bout
-en bout.
+Ici on ingère une fenêtre FIGÉE de jours UTC complets (96 lots de 15 min par
+jour), par défaut du 16 au 19 octobre 2026, écrits en fichiers part-00000,
+part-00001… dans chaque partition jour.
 
-Lancement (depuis la racine du dépôt) :
-    python ingestion/ingest_gdelt.py --limit 5000
+Lancement (depuis la racine du dépôt, contrat §6) :
+    python ingestion/ingest_gdelt.py --config config/sources.yml  # 16 -> 19/10/2026 (~32 min)
+    python ingestion/ingest_gdelt.py --start 2026-10-16 --days 1  # surcharge : un seul jour
     python ingestion/ingest_gdelt.py --offline   # échantillon synthétique (hors ligne)
 """
 from __future__ import annotations
@@ -47,13 +50,17 @@ from pathlib import Path
 
 import pandas as pd
 import requests
+import yaml
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+REPO_ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(REPO_ROOT / "src"))
 from filrouge import manifest, net, writers  # noqa: E402
 
 # Point d'entrée du flux temps réel : liste du dernier lot (3 lignes export /
 # mentions / gkg, chacune « taille hash URL »).
 LASTUPDATE = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
+# Un lot = un fichier par tranche de 15 min, nommé par son horodatage YYYYMMDDHHMMSS.
+EXPORT_URL = "http://data.gdeltproject.org/gdeltv2/{}.export.CSV.zip"
 
 # ── Codebook GDELT 2.0 Event : les 61 colonnes, DANS L'ORDRE, du fichier brut
 # TAB-séparé et SANS en-tête. C'est LE piège de cette source : sans ces noms,
@@ -195,6 +202,34 @@ def fetch_export(url: str, limiter: net.RateLimiter, limit: int) -> pd.DataFrame
     return df
 
 
+def fetch_days(start: datetime, days: int, limiter: net.RateLimiter,
+               limit: int) -> tuple[pd.DataFrame, list[str], list[str]]:
+    """Télécharge `days` jours UTC COMPLETS à partir de `start` (minuit UTC),
+    soit 96 lots de 15 min par jour (00:00:00 -> 23:45:00).
+
+    Jours complets uniquement : une partition `day=` est remplacée à chaque run
+    (idempotence), un jour partiel écraserait donc une version plus complète.
+    Un lot absent (404 après retries) est journalisé et sauté. Renvoie
+    (lots concaténés, horodatages lus, horodatages manquants).
+    """
+    frames: list[pd.DataFrame] = []
+    ok: list[str] = []
+    missing: list[str] = []
+    for step in range(days * 96):
+        stamp = (start + timedelta(minutes=15 * step)).strftime("%Y%m%d%H%M%S")
+        try:
+            frames.append(fetch_export(EXPORT_URL.format(stamp), limiter, limit))
+            ok.append(stamp)
+        except (RuntimeError, zipfile.BadZipFile) as exc:
+            missing.append(stamp)
+            print(f"[SKIP] lot {stamp} indisponible ({exc.__cause__ or exc})")
+        if (step + 1) % 96 == 0:
+            print(f"[OK]   jour {stamp[:8]} : {sum(s.startswith(stamp[:8]) for s in ok)}/96 lots")
+    if not frames:
+        raise RuntimeError(f"Aucun lot disponible sur les {days} derniers jours")
+    return pd.concat(frames, ignore_index=True), ok, missing
+
+
 def build_output(raw: pd.DataFrame) -> pd.DataFrame:
     """Projette le sous-ensemble clé, type explicitement et dérive year/month/day.
 
@@ -262,53 +297,108 @@ def build_synthetic(n: int = 200) -> pd.DataFrame:
     return build_output(raw)
 
 
+def load_config(path: Path) -> dict:
+    """Traduit config/sources.yml en valeurs par défaut des options CLI.
+
+    Priorité : option passée en ligne de commande > sources.yml > défaut du script.
+    date_from/date_to -> --start/--days ; output_dir (data/raw/gdelt) -> --out
+    (racine data/) ; bloc gdelt: -> --limit, --max-rows-per-file, --offline.
+    """
+    cfg = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
+    defaults: dict = {}
+    if "date_from" in cfg:
+        # str() : YAML lit une date non quotée comme datetime.date.
+        defaults["start"] = str(cfg["date_from"])
+        if "date_to" in cfg:
+            d0 = datetime.strptime(str(cfg["date_from"]), "%Y-%m-%d")
+            d1 = datetime.strptime(str(cfg["date_to"]), "%Y-%m-%d")
+            defaults["days"] = (d1 - d0).days + 1  # bornes incluses
+    if "output_dir" in cfg:
+        # output_dir = <racine data>/raw/gdelt ; le script attend la racine data/.
+        defaults["out"] = str(REPO_ROOT / Path(cfg["output_dir"]).parents[1])
+    for key in ("limit", "max_rows_per_file", "offline"):
+        if key in (cfg.get("gdelt") or {}):
+            defaults[key] = cfg["gdelt"][key]
+    return defaults
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
+    ap.add_argument("--config", default="config/sources.yml",
+                    help="paramètres du sujet (contrat §6) ; relatif au dossier courant "
+                         "ou à la racine du dépôt")
+    ap.add_argument("--start", default="2026-10-16",
+                    help="premier jour UTC ingéré, AAAA-MM-JJ (fenêtre figée -> run reproductible)")
+    ap.add_argument("--days", type=int, default=4,
+                    help="nb de jours UTC complets ingérés à partir de --start")
     ap.add_argument("--limit", type=int, default=5000,
-                    help="nb max de lignes lues dans le lot (démonstration)")
-    ap.add_argument("--out", default=str(Path(__file__).resolve().parents[1] / "data"),
+                    help="nb max de lignes lues par lot de 15 min")
+    ap.add_argument("--max-rows-per-file", type=int, default=30_000,
+                    help="taille max d'un fichier part-0000N.parquet dans une partition")
+    ap.add_argument("--out", default=str(REPO_ROOT / "data"),
                     help="racine data/ (contrat §1) : écrit <out>/raw/gdelt/ et <out>/sample/")
     ap.add_argument("--extracted-at", default=None,
                     help="horodatage d'extraction (UTC) inscrit au MANIFEST ; "
                          "par défaut l'heure courante")
     ap.add_argument("--offline", action="store_true",
                     help="force l'échantillon synthétique (pas d'accès réseau)")
+
+    # 1er passage : seulement --config, pour charger le YAML comme valeurs par
+    # défaut ; 2e passage : les options explicites de la ligne de commande priment.
+    cfg_path = Path(ap.parse_known_args()[0].config)
+    if not cfg_path.is_absolute() and not cfg_path.exists():
+        cfg_path = REPO_ROOT / cfg_path
+    if not cfg_path.exists():
+        ap.error(f"fichier de configuration introuvable : {cfg_path}")
+    ap.set_defaults(**load_config(cfg_path))
     args = ap.parse_args()
     if args.extracted_at is None:
         args.extracted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    print(f"[CFG] {cfg_path} -> {args.days} jour(s) à partir du {args.start}")
 
     out_base = Path(args.out)
     raw_dir = out_base / "raw" / "gdelt"
     sample_dir = out_base / "sample"
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = REPO_ROOT
 
     # Débit public GDELT = 1 requête / 5 s -> RateLimiter(min_interval=5).
     limiter = net.RateLimiter(min_interval=5)
 
     synthetic = args.offline
     source_url = "(synthétique)"
+    lots_note = ""
     if not args.offline:
         try:
-            url = resolve_export_url(limiter)
-            source_url = url
-            raw = fetch_export(url, limiter, args.limit)
+            start = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+            raw, ok, missing = fetch_days(start, args.days, limiter, args.limit)
+            source_url = (f"{len(ok)} lots ({ok[0]} -> {ok[-1]}), "
+                          f"{len(missing)} manquant(s)")
+            lots_note = f"{len(ok)} lots lus, {len(missing)} manquant(s). "
             df = build_output(raw)
         except Exception as exc:  # réseau coupé, quota, format inattendu
-            print(f"[WARN] flux GDELT injoignable ({exc!s}). "
+            print(f"[WARN] flux GDELT injoignable ({exc.__cause__ or exc}). "
                   f"Repli sur échantillon SYNTHÉTIQUE.")
             synthetic = True
             df = build_synthetic()
     else:
         df = build_synthetic()
 
-    writers.write_parquet_partitioned(df, raw_dir, ["year", "month", "day"])
+    writers.write_parquet_partitioned(df, raw_dir, ["year", "month", "day"],
+                                      max_rows_per_file=args.max_rows_per_file)
     sample_dir.mkdir(parents=True, exist_ok=True)
-    df.head(1000).to_parquet(sample_dir / "gdelt_sample.parquet", index=False)
+    # Échantillon (contrat §1 : <= 1 000 lignes) tiré au hasard sur toute la
+    # fenêtre, pas les 1 000 premières lignes (qui ne couvriraient que le 1er lot).
+    # Graine fixe -> même échantillon à chaque run, trié pour rester lisible.
+    sample = df.sample(n=min(1000, len(df)), random_state=42).sort_values("DATEADDED")
+    sample.to_parquet(sample_dir / "gdelt_sample.parquet", index=False)
 
     dates = df["dateadded_utc"].dropna()
     notes = (
-        "Lot temps réel GDELT 2.0 Event (rafraîchi toutes les 15 min, sans clé). "
-        "Partition sur DATEADDED (instant d'ingestion) ; SQLDATE = date événement, "
+        f"GDELT 2.0 Event, {args.days} jours UTC complets en lots de 15 min (sans clé). "
+        + lots_note +
+        "Partition sur DATEADDED (instant d'ingestion), fichiers de "
+        f"{args.max_rows_per_file} lignes max (part-00000, part-00001…) ; "
+        "SQLDATE = date événement, "
         "conservée en colonne. NumMentions/AvgTone = SIGNAL DE COUVERTURE médiatique, "
         "PAS vérité terrain. Historique complet -> BigQuery gdelt-bq.gdeltv2 (borné, "
         "jamais SELECT *)."
@@ -335,6 +425,30 @@ def main() -> None:
     print(f"     source   : {source_url}")
     print(f"     période  : {man['date_range']}")
     print(f"     fichiers : {man['file_count']}  |  octets : {man['total_bytes']}")
+
+    # Dernière étape, une fois le téléchargement global et le sample écrits.
+    csv_path = export_sample_csv(sample_dir / "gdelt_sample.parquet")
+    print(f"     sample CSV : {csv_path}")
+
+
+def export_sample_csv(sample_path: Path) -> Path:
+    """Traduit le sample Parquet en CSV lisible, AVEC en-tête de colonnes.
+
+    Le CSV brut GDELT n'a pas d'en-tête (61 colonnes anonymes) ; ici la première
+    ligne porte les noms du codebook (GLOBALEVENTID, SQLDATE…) et des colonnes
+    dérivées, pour pouvoir ouvrir le sample dans un tableur sans lire le code.
+    Relit le Parquet écrit sur disque : le CSV reflète exactement le sample versionné.
+    """
+    df = pd.read_parquet(sample_path)
+    csv_path = sample_path.with_suffix(".csv")
+    df.to_csv(
+        csv_path,
+        index=False,
+        header=True,
+        encoding="utf-8",
+        date_format="%Y-%m-%dT%H:%M:%SZ",  # dateadded_utc en ISO 8601 UTC
+    )
+    return csv_path
 
 
 if __name__ == "__main__":
