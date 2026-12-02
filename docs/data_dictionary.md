@@ -25,12 +25,19 @@ Le fichier brut GDELT compte **~61 colonnes TAB-séparées SANS en-tête** (code
 | `month` | int64 | — | non | `7` | Mois d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
 | `day` | int64 | — | non | `15` | Jour d'ingestion (clé de partition) | Dérivée de `DATEADDED` |
 
-## Notes de volumétrie (run réel du 2026-12-01)
-- Lignes ingérées : **1 421** (un seul lot temps réel de 15 min, `--limit 5000`)
-- Période d'**ingestion** (partition) : **2026-12-01**, lot `DATEADDED = 2026-12-01 10:30:00 UTC` (partition `year=2026/month=12/day=1`)
-- Étendue des **dates d'événement** (`SQLDATE`) dans ce lot : **2025-12-01 → 2026-12-01**
-- Taille : ~53 Ko (Parquet snappy, 1 fichier)
-- Voir `MANIFEST.json` (racine du dépôt) pour la carte d'identité complète de ce run.
+## Notes de volumétrie (backfill HTTP du 2026-12-01, `--since 2026-11-29`)
+- Lignes ingérées : **220 970**, sur **251 lots** de 15 min (1 seul indisponible
+  sur toute la période — le tout dernier, pas encore publié au moment du run)
+- Période d'**ingestion** (partitions) : **2026-11-29 → 2026-12-01**, 3 partitions
+  (`year=2026/month=11/day=29`, `day=30`, `month=12/day=1`)
+- Taille totale : ~9,8 Mo (Parquet snappy, 251 fichiers `part-<DATEADDED>-00000.parquet`)
+- `record_count`/`file_count`/`date_range` du `MANIFEST.json` sont **cumulés** sur
+  toute l'arborescence `data/raw/gdelt/` (tous les lots déjà ingérés, pas
+  seulement le dernier run) — voir `known_issues.md`, point 7.
+- Obtenu sans BigQuery ni clé : le serveur HTTP de GDELT sert directement tout
+  lot passé par son horodatage exact, pas seulement « le dernier » (voir
+  `ingest_gdelt.py --since`/`--until`).
+- Voir `MANIFEST.json` (racine du dépôt) pour la carte d'identité complète du lot le plus récent.
 - Volume **cible** (échelle M2) : **100 M+ événements** (depuis 2015) + **300 M+ mentions**, base GKG de **plusieurs To** — via BigQuery `gdelt-bq.gdeltv2`
 
 ## Conventions

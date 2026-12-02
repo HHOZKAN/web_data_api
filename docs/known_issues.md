@@ -35,6 +35,19 @@
    (jamais `SELECT *` : la table fait plusieurs To, le coût explose vite). L'API DOC
    ne couvre qu'une fenêtre glissante ~3 mois.
 
+7. **La partition `day=` contient plusieurs lots, pas un seul (piège d'idempotence).**
+   Relancer le pipeline toutes les 15 min (usage normal d'un flux vivant) produit
+   plusieurs lots **différents** dans la même partition `year=/month=/day=` — une
+   seule journée peut contenir 96 lots de 15 min. L'idempotence du contrat §2
+   (« une ré-exécution remplace une partition ») s'applique donc au **lot**
+   (`DATEADDED` exact), pas à la partition entière : chaque fichier est nommé
+   `part-<DATEADDED>-NNNNN.parquet`. Ré-exécuter avec le même lot remplace
+   proprement son propre fichier ; un lot différent s'ajoute aux fichiers déjà
+   présents sans les effacer. `MANIFEST.json` (`record_count`, dates) reflète donc
+   le **cumul** de tous les lots déjà ingérés sous `data/raw/gdelt/`, pas seulement
+   le dernier run — à ne pas confondre avec la taille du dernier lot (affichée dans
+   la sortie console du script).
+
 ## Notes de robustesse du pipeline
 - **Flux vivant, sans clé.** `lastupdate.txt` change toutes les 15 min : le nombre de
   lignes et la période varient d'une exécution à l'autre (source « vivante » au sens
@@ -46,10 +59,12 @@
 - **Licence.** GDELT est libre d'usage avec **attribution** (« The GDELT Project »).
 
 ## État actuel de ce dépôt
-- `data/raw/gdelt/` contient un run **réel** (2026-12-01, 1 421 événements, lot
-  `DATEADDED` 10:30 UTC) — voir `MANIFEST.json` à la racine.
+- `data/raw/gdelt/` contient un run **réel** (2026-12-01, 1 665 événements, lot
+  `DATEADDED` 14:00 UTC) — voir `MANIFEST.json` à la racine.
 - Piège rencontré en pratique : le fichier `*.export.CSV.zip` du **tout dernier**
   lot annoncé par `lastupdate.txt` est parfois publié plusieurs minutes après que
   `mentions`/`gkg` le soient déjà (404 temporaire). `resolve_export_url` recule
   alors par pas de 15 min jusqu'à trouver un lot déjà disponible, plutôt que de
   basculer sur l'échantillon synthétique dès le premier échec.
+- Deuxième piège rencontré et corrigé : voir point 7 ci-dessus (idempotence par
+  lot, pas par partition).

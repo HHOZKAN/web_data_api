@@ -24,15 +24,19 @@ années), DATEADDED = date d'AJOUT au flux (l'instant d'ingestion). Un lot 15 mi
 partagé sur DATEADDED tient dans UNE partition propre ; partitionné sur SQLDATE il
 se fragmenterait sur des mois. On partitionne donc sur DATEADDED (voir plus bas).
 
-Amorçage de l'historique complet (100 M+ événements depuis 2015, base GKG de
-plusieurs To) : via le dataset public BigQuery `gdelt-bq.gdeltv2` — avec
-discipline coût stricte (jamais SELECT *, toujours borné par date). Voir README.
-Ici on ingère UN lot temps réel — suffisant pour démontrer le pipeline de bout
-en bout.
+Amorçage d'un passé récent (`--since`/`--until`) : le serveur HTTP de GDELT sert
+directement n'importe quel lot de 15 min depuis le lancement de GDELT 2.0
+(19/02/2015), pas seulement le dernier — aucune clé, aucun compte requis. Pour
+un historique massif (100 M+ événements, base GKG de plusieurs To), voir plutôt
+le dataset public BigQuery `gdelt-bq.gdeltv2` (discipline coût stricte, jamais
+SELECT *, toujours borné par date) — hors scope ici, ça demande des credentials
+GCP et casse le « sans clé » de ce pipeline.
 
 Lancement (depuis la racine du dépôt) :
     python ingestion/ingest_gdelt.py --limit 5000
-    python ingestion/ingest_gdelt.py --offline   # échantillon synthétique (hors ligne)
+    python ingestion/ingest_gdelt.py --offline            # échantillon synthétique (hors ligne)
+    python ingestion/ingest_gdelt.py --since 2026-11-28    # backfill HTTP, UTC, jusqu'à maintenant
+    python ingestion/ingest_gdelt.py --since 2026-11-28 --until 2026-11-29
 """
 from __future__ import annotations
 
@@ -51,9 +55,10 @@ import requests
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 from filrouge import manifest, net, writers  # noqa: E402
 
-# Point d'entrée du flux temps réel : liste du dernier lot (3 lignes export /
-# mentions / gkg, chacune « taille hash URL »).
-LASTUPDATE = "http://data.gdeltproject.org/gdeltv2/lastupdate.txt"
+# Racine du serveur HTTP GDELT : sert aussi bien le dernier lot (lastupdate.txt)
+# que n'importe quel lot passé par son horodatage exact (voir backfill()).
+BASE_URL = "http://data.gdeltproject.org/gdeltv2"
+LASTUPDATE = f"{BASE_URL}/lastupdate.txt"
 
 # ── Codebook GDELT 2.0 Event : les 61 colonnes, DANS L'ORDRE, du fichier brut
 # TAB-séparé et SANS en-tête. C'est LE piège de cette source : sans ces noms,
@@ -262,6 +267,65 @@ def build_synthetic(n: int = 200) -> pd.DataFrame:
     return build_output(raw)
 
 
+def iter_batch_timestamps(since: datetime, until: datetime):
+    """Horodatages alignés sur la grille 15 min de GDELT, entre `since` et `until`
+    (bornes incluses, UTC naïf). `since` est ramené au multiple de 15 min
+    précédent (GDELT ne publie qu'à :00/:15/:30/:45)."""
+    aligned = since - timedelta(
+        minutes=since.minute % 15, seconds=since.second, microseconds=since.microsecond
+    )
+    ts = aligned
+    while ts <= until:
+        yield ts
+        ts += timedelta(minutes=15)
+
+
+def backfill(
+    since: datetime,
+    until: datetime,
+    limiter: net.RateLimiter,
+    limit: int,
+    raw_dir: Path,
+    max_rows_per_file: int | None,
+) -> tuple[pd.DataFrame | None, int, int, int]:
+    """Télécharge chaque lot de 15 min entre `since` et `until` via le serveur
+    HTTP GDELT (même mécanisme que le flux temps réel, mais à une date choisie
+    au lieu de « la dernière ») et les écrit au fil de l'eau.
+
+    Chaque lot a son propre `file_tag` (son horodatage) : un lot manquant ou en
+    échec est journalisé et sauté, sans interrompre le reste du backfill ; un
+    lot déjà présent (ré-exécution sur une période déjà couverte) est remplacé
+    proprement (idempotence par lot, voir writers.py). `limiter` est partagé
+    avec le reste du script : le débit public de 1 req/5 s est respecté sur
+    toute la durée du backfill, lot manquant compris (retries de net.get).
+
+    Renvoie (dernier DataFrame récupéré ou None, nb de lots OK, nb de lots
+    manquants, nb total d'événements écrits) — pour l'échantillon et le résumé
+    console, le reste (MANIFEST) est recalculé après coup sur l'état cumulé du
+    dossier.
+    """
+    last_df: pd.DataFrame | None = None
+    ok = missing = total_rows = 0
+    for ts in iter_batch_timestamps(since, until):
+        url = f"{BASE_URL}/{ts:%Y%m%d%H%M%S}.export.CSV.zip"
+        try:
+            raw = fetch_export(url, limiter, limit)
+            df = build_output(raw)
+        except Exception as exc:  # 404 (lot pas encore publié / jamais existé), réseau...
+            print(f"[SKIP] {ts:%Y-%m-%d %H:%M} UTC indisponible ({exc!s})")
+            missing += 1
+            continue
+        writers.write_parquet_partitioned(
+            df, raw_dir, ["year", "month", "day"],
+            max_rows_per_file=max_rows_per_file, file_tag=f"{ts:%Y%m%d%H%M%S}",
+        )
+        ok += 1
+        total_rows += len(df)
+        last_df = df
+        print(f"[OK]   {ts:%Y-%m-%d %H:%M} UTC -> {len(df)} événements")
+    return last_df, ok, missing, total_rows
+
+
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--limit", type=int, default=5000,
@@ -273,6 +337,17 @@ def main() -> None:
                          "par défaut l'heure courante")
     ap.add_argument("--offline", action="store_true",
                     help="force l'échantillon synthétique (pas d'accès réseau)")
+    ap.add_argument("--rows-per-file", type=int, default=None,
+                    help="découpe chaque partition en part-NNNNN.parquet de "
+                         "N lignes max (défaut : 1 seul fichier par partition)")
+    ap.add_argument("--since", default=None,
+                    help="backfill HTTP : horodatage UTC de début (ex. 2026-11-28 ou "
+                         "2026-11-28T12:00:00) ; sans --until, va jusqu'à maintenant")
+    ap.add_argument("--until", default=None,
+                    help="backfill HTTP : horodatage UTC de fin (défaut : maintenant)")
+    ap.add_argument("--manifest-dir", default=None,
+                    help="dossier où écrire MANIFEST.json (défaut : racine du dépôt). "
+                         "À changer explicitement pour tester sans toucher au MANIFEST réel.")
     args = ap.parse_args()
     if args.extracted_at is None:
         args.extracted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -280,14 +355,39 @@ def main() -> None:
     out_base = Path(args.out)
     raw_dir = out_base / "raw" / "gdelt"
     sample_dir = out_base / "sample"
-    repo_root = Path(__file__).resolve().parents[1]
+    repo_root = Path(args.manifest_dir) if args.manifest_dir else Path(__file__).resolve().parents[1]
+
+    since = datetime.fromisoformat(args.since) if args.since else None
+    until = (
+        datetime.fromisoformat(args.until) if args.until
+        else datetime.now(timezone.utc).replace(tzinfo=None) if since
+        else None
+    )
 
     # Débit public GDELT = 1 requête / 5 s -> RateLimiter(min_interval=5).
     limiter = net.RateLimiter(min_interval=5)
 
     synthetic = args.offline
     source_url = "(synthétique)"
-    if not args.offline:
+    already_written = False
+
+    if args.offline:
+        df = build_synthetic()
+    elif since is not None:
+        df, ok, missing, total_rows = backfill(
+            since, until, limiter, args.limit, raw_dir, args.rows_per_file
+        )
+        already_written = ok > 0
+        source_url = (
+            f"backfill HTTP {since:%Y-%m-%d %H:%M} -> {until:%Y-%m-%d %H:%M} UTC "
+            f"({ok} lots OK, {missing} indisponibles, {total_rows} événements)"
+        )
+        if df is None:
+            print("[WARN] aucun lot récupéré sur la période demandée. "
+                  "Repli sur échantillon SYNTHÉTIQUE.")
+            synthetic = True
+            df = build_synthetic()
+    else:
         try:
             url = resolve_export_url(limiter)
             source_url = url
@@ -298,14 +398,23 @@ def main() -> None:
                   f"Repli sur échantillon SYNTHÉTIQUE.")
             synthetic = True
             df = build_synthetic()
-    else:
-        df = build_synthetic()
 
-    writers.write_parquet_partitioned(df, raw_dir, ["year", "month", "day"])
+    if not already_written:
+        # Identifiant du LOT (le DATEADDED du batch de 15 min), pas de la partition :
+        # plusieurs lots tombent dans la même partition year=/month=/day= au fil des
+        # exécutions successives (flux vivant). Sans ce tag, chaque nouveau run
+        # effacerait les lots précédents du même jour (voir known_issues.md, point 7).
+        batch_ids = df["DATEADDED"].dropna().unique()
+        file_tag = str(int(batch_ids[0])) if len(batch_ids) else "unknown"
+        writers.write_parquet_partitioned(
+            df, raw_dir, ["year", "month", "day"],
+            max_rows_per_file=args.rows_per_file, file_tag=file_tag,
+        )
+
     sample_dir.mkdir(parents=True, exist_ok=True)
     df.head(1000).to_parquet(sample_dir / "gdelt_sample.parquet", index=False)
 
-    dates = df["dateadded_utc"].dropna()
+    date_from, date_to = manifest.date_range_from_partitions(raw_dir)
     notes = (
         "Lot temps réel GDELT 2.0 Event (rafraîchi toutes les 15 min, sans clé). "
         "Partition sur DATEADDED (instant d'ingestion) ; SQLDATE = date événement, "
@@ -313,6 +422,8 @@ def main() -> None:
         "PAS vérité terrain. Historique complet -> BigQuery gdelt-bq.gdeltv2 (borné, "
         "jamais SELECT *)."
     )
+    if since is not None:
+        notes += f" Dernier run : {source_url}."
     if synthetic:
         notes = "⚠ ÉCHANTILLON SYNTHÉTIQUE (données fabriquées, non-GDELT) — " + notes
 
@@ -320,21 +431,21 @@ def main() -> None:
         source="gdelt",
         subject_code="E",
         extracted_at_utc=args.extracted_at,
-        date_from=str(dates.min().date()) if not dates.empty else "n/a",
-        date_to=str(dates.max().date()) if not dates.empty else "n/a",
+        date_from=date_from,
+        date_to=date_to,
         partition_scheme="year/month/day",
-        record_count=len(df),
+        record_count=manifest.count_rows(raw_dir),  # cumulé : plusieurs lots/jour s'accumulent
         data_dir=raw_dir,
-        known_issues_count=6,
+        known_issues_count=7,
         notes=notes,
     )
     manifest.write_manifest(man, repo_root)
 
     tag = "SYNTHÉTIQUE" if synthetic else "RÉEL"
-    print(f"[OK · {tag}] {len(df)} événements -> {raw_dir}")
+    print(f"[OK · {tag}] -> {raw_dir}")
     print(f"     source   : {source_url}")
-    print(f"     période  : {man['date_range']}")
-    print(f"     fichiers : {man['file_count']}  |  octets : {man['total_bytes']}")
+    print(f"     cumulé   : {man['record_count']} événements, {man['date_range']}, "
+          f"{man['file_count']} fichiers, {man['total_bytes']} octets")
 
 
 if __name__ == "__main__":
