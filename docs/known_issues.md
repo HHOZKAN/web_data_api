@@ -4,9 +4,11 @@
 
 
 Un événement n'apparaît dans GDELT que si la presse en parle. Les indicateurs
-comme `NumMentions` (nombre de mentions), `NumSources` (nombre de sources) ou
-`AvgTone` (ton moyen des articles) décrivent donc l'attention des médias, et non
-l'importance réelle d'un événement.
+comme `NumMentions` (nombre de mentions) ou `AvgTone` (ton moyen des articles)
+décrivent donc l'attention des médias, et non l'importance réelle d'un
+événement. C'est aussi le cas de `NumSources` et `NumArticles`, présentes dans
+la source mais non conservées dans notre sortie (voir le dictionnaire de
+données, section 4).
 Les grands sujets d'actualité créent des pics artificiels ;
 Les régions peu médiatisées sont presque invisibles.
 
@@ -115,11 +117,13 @@ d'extraction et la version du code changent dans `MANIFEST.json`.
 
 Chaque jour est rangé dans son propre dossier, supprimé puis recréé à chaque exécution. Pour la même raison, nous ne collectons que des journées complètes : une journée partielle remplacerait une version plus complète.
 
-Un lot introuvable (après 5 tentatives) est signalé puis ignoré, et le nombre de lots manquants est noté dans `MANIFEST.json`. Une mise en veille de l'ordinateur pendant l'exécution provoque ce type de trou (constaté lors d'un test fin novembre) : mieux vaut le garder allumé jusqu'à la fin.
+Un lot introuvable ou illisible (fichier absent après 5 tentatives, archive corrompue, CSV mal formé) est signalé puis ignoré, sans interrompre la collecte, et le nombre de lots manquants est noté dans `MANIFEST.json`. Une mise en veille de l'ordinateur pendant l'exécution provoque ce type de trou (constaté lors d'un test fin novembre) : mieux vaut le garder allumé jusqu'à la fin.
 
-Les données sont gardées en mémoire puis écrites en une seule fois. C'est adapté à quelques jours ; pour plusieurs semaines, il faudrait écrire les fichiers jour par jour.
+Chaque lot est lu avec une limite de lignes (`limit`, 5 000 par défaut). Sur notre collecte, le plus gros lot compte 2 540 lignes, la limite n'a donc jamais été atteinte. Si elle l'était, le lot serait signalé comme tronqué dans la console et dans `MANIFEST.json`.
 
-Si GDELT est injoignable, ou avec l'option `--offline`, le script génère un petit jeu de données fictives ayant la même structure que les vraies, pour tester la suite du projet. Elles sont signalées dans `MANIFEST.json` par la mention « ⚠ ÉCHANTILLON SYNTHÉTIQUE » et ne doivent jamais être confondues avec de vraies données.
+Les fichiers téléchargés sont conservés dans un cache local (`data/cache/gdelt/`, non versionné). Si le run échoue après le téléchargement, une relance réutilise ces fichiers au lieu de tout retélécharger. Les données restent en revanche gardées en mémoire puis écrites en une seule fois : c'est adapté à quelques jours, mais pour plusieurs semaines il faudrait écrire les fichiers jour par jour.
+
+Avec l'option `--offline`, le script génère un petit jeu de données fictives ayant la même structure que les vraies, pour tester la suite du projet. Elles sont écrites à part, dans `data/synthetic/` (avec leur propre `MANIFEST.json`, marqué « ⚠ ÉCHANTILLON SYNTHÉTIQUE »), et ne peuvent donc jamais se mélanger aux vraies données. Si GDELT est injoignable sans cette option, le script s'arrête avec un message d'erreur plutôt que de produire des données fictives.
 
 Le fichier `lastupdate.txt` de GDELT annonce parfois un lot quelques minutes avant qu'il soit en ligne. Notre fonction `resolve_export_url` gère ce cas en reprenant le lot précédent. Elle reste disponible pour récupérer les derniers lots.
 

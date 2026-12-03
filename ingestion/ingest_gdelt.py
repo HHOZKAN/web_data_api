@@ -33,9 +33,9 @@ jour), par défaut du 16 au 19 octobre 2026, écrits en fichiers part-00000,
 part-00001… dans chaque partition jour.
 
 Lancement (depuis la racine du dépôt, contrat §6) :
-    python ingestion/ingest_gdelt.py --config config/sources.yml  # 16 -> 19/10/2026 (~32 min)
+    python ingestion/ingest_gdelt.py --config config/sources.yml  # 16 -> 19/10/2026 (30 min à 1 h+)
     python ingestion/ingest_gdelt.py --start 2026-10-16 --days 1  # surcharge : un seul jour
-    python ingestion/ingest_gdelt.py --offline   # échantillon synthétique (hors ligne)
+    python ingestion/ingest_gdelt.py --offline   # échantillon synthétique, écrit dans data/synthetic/
 """
 from __future__ import annotations
 
@@ -44,6 +44,7 @@ import csv
 import io
 import re
 import sys
+import time
 import zipfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -149,6 +150,9 @@ def resolve_export_url(limiter: net.RateLimiter) -> str:
     publié quelques minutes après que lastupdate.txt l'annonce (mentions/gkg
     arrivent en premier). On recule alors par pas de 15 min jusqu'à trouver
     un lot déjà disponible, plutôt que d'échouer sur le lot le plus récent.
+
+    Non utilisée par le run sur fenêtre figée (main) : conservée pour un futur
+    mode « derniers lots » (voir known_issues.md).
     """
     text = net.get(LASTUPDATE, limiter=limiter).text
     url = None
@@ -177,11 +181,47 @@ def resolve_export_url(limiter: net.RateLimiter) -> str:
     return url
 
 
-def fetch_export(url: str, limiter: net.RateLimiter, limit: int) -> pd.DataFrame:
-    """Télécharge le zip export, le dézippe en mémoire et lit les `limit`
-    premières lignes en TAB-séparé avec les noms du codebook (pas d'en-tête).
+def _download(url: str, limiter: net.RateLimiter, cache_dir: Path | None) -> bytes:
+    """Renvoie le contenu du zip, depuis le cache local s'il y est déjà.
+
+    Le cache évite de tout retélécharger si le run échoue après le
+    téléchargement (ex. écriture Parquet impossible) : une relance ne
+    redemande au serveur que les lots absents du cache. L'écriture passe par
+    un fichier temporaire pour ne jamais laisser un zip tronqué en cache.
     """
+    cached = cache_dir / url.rsplit("/", 1)[-1] if cache_dir else None
+    if cached is not None and cached.exists():
+        return cached.read_bytes()
     content = net.get(url, limiter=limiter, timeout=60).content
+    if cached is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        tmp = cached.with_suffix(".part")
+        tmp.write_bytes(content)
+        tmp.replace(cached)
+    return content
+
+
+def fetch_export(url: str, limiter: net.RateLimiter, limit: int,
+                 cache_dir: Path | None = None) -> pd.DataFrame:
+    """Télécharge le zip export (ou le relit depuis le cache), le dézippe en
+    mémoire et lit les `limit` premières lignes en TAB-séparé avec les noms du
+    codebook (pas d'en-tête).
+
+    Si le contenu est illisible, le fichier en cache est supprimé pour qu'une
+    relance le retélécharge, puis l'erreur est propagée à l'appelant.
+    """
+    content = _download(url, limiter, cache_dir)
+    try:
+        df = _read_export(content, limit)
+    except Exception:
+        if cache_dir is not None:
+            (cache_dir / url.rsplit("/", 1)[-1]).unlink(missing_ok=True)
+        raise
+    return df
+
+
+def _read_export(content: bytes, limit: int) -> pd.DataFrame:
+    """Lit le CSV contenu dans un zip export GDELT."""
     with zipfile.ZipFile(io.BytesIO(content)) as zf:
         inner = zf.namelist()[0]  # un seul CSV par archive
         with zf.open(inner) as fh:
@@ -202,32 +242,59 @@ def fetch_export(url: str, limiter: net.RateLimiter, limit: int) -> pd.DataFrame
     return df
 
 
-def fetch_days(start: datetime, days: int, limiter: net.RateLimiter,
-               limit: int) -> tuple[pd.DataFrame, list[str], list[str]]:
+PROGRESS_EVERY = 12  # une ligne de progression toutes les 3 h de données
+
+
+def fetch_days(start: datetime, days: int, limiter: net.RateLimiter, limit: int,
+               cache_dir: Path | None = None,
+               ) -> tuple[pd.DataFrame, list[str], list[str], list[str]]:
     """Télécharge `days` jours UTC COMPLETS à partir de `start` (minuit UTC),
     soit 96 lots de 15 min par jour (00:00:00 -> 23:45:00).
 
     Jours complets uniquement : une partition `day=` est remplacée à chaque run
     (idempotence), un jour partiel écraserait donc une version plus complète.
-    Un lot absent (404 après retries) est journalisé et sauté. Renvoie
-    (lots concaténés, horodatages lus, horodatages manquants).
+
+    Toute erreur sur un lot (404 après retries, zip corrompu, CSV illisible…)
+    est journalisée et le lot est compté comme manquant : un seul lot
+    défectueux ne doit jamais faire perdre le reste du run. Un lot qui atteint
+    `limit` lignes est signalé comme tronqué.
+
+    Renvoie (lots concaténés, horodatages lus, horodatages manquants,
+    horodatages tronqués).
     """
     frames: list[pd.DataFrame] = []
     ok: list[str] = []
     missing: list[str] = []
-    for step in range(days * 96):
+    truncated: list[str] = []
+    total = days * 96
+    t0 = time.monotonic()
+    for step in range(total):
         stamp = (start + timedelta(minutes=15 * step)).strftime("%Y%m%d%H%M%S")
         try:
-            frames.append(fetch_export(EXPORT_URL.format(stamp), limiter, limit))
-            ok.append(stamp)
-        except (RuntimeError, zipfile.BadZipFile) as exc:
+            df = fetch_export(EXPORT_URL.format(stamp), limiter, limit, cache_dir)
+        except Exception as exc:  # noqa: BLE001 — isolé au lot, jamais au run
             missing.append(stamp)
-            print(f"[SKIP] lot {stamp} indisponible ({exc.__cause__ or exc})")
-        if (step + 1) % 96 == 0:
-            print(f"[OK]   jour {stamp[:8]} : {sum(s.startswith(stamp[:8]) for s in ok)}/96 lots")
+            print(f"[SKIP] lot {stamp} indisponible ({type(exc).__name__}: "
+                  f"{exc.__cause__ or exc})")
+        else:
+            frames.append(df)
+            ok.append(stamp)
+            if len(df) >= limit:
+                truncated.append(stamp)
+                print(f"[WARN] lot {stamp} tronqué à {limit} lignes "
+                      f"(augmenter --limit pour tout lire)")
+        done = step + 1
+        if done % PROGRESS_EVERY == 0 and done % 96 != 0:
+            elapsed = time.monotonic() - t0
+            eta = elapsed / done * (total - done)
+            print(f"[..]   {done}/{total} lots · {elapsed / 60:.1f} min écoulées · "
+                  f"reste ~{eta / 60:.0f} min")
+        if done % 96 == 0:
+            print(f"[OK]   jour {stamp[:8]} : "
+                  f"{sum(s.startswith(stamp[:8]) for s in ok)}/96 lots")
     if not frames:
-        raise RuntimeError(f"Aucun lot disponible sur les {days} derniers jours")
-    return pd.concat(frames, ignore_index=True), ok, missing
+        raise RuntimeError(f"Aucun lot disponible sur les {days} jour(s) demandés")
+    return pd.concat(frames, ignore_index=True), ok, missing, truncated
 
 
 def build_output(raw: pd.DataFrame) -> pd.DataFrame:
@@ -341,7 +408,13 @@ def main() -> None:
                     help="horodatage d'extraction (UTC) inscrit au MANIFEST ; "
                          "par défaut l'heure courante")
     ap.add_argument("--offline", action="store_true",
-                    help="force l'échantillon synthétique (pas d'accès réseau)")
+                    help="génère un échantillon SYNTHÉTIQUE (pas d'accès réseau), "
+                         "écrit à part dans <out>/synthetic/")
+    ap.add_argument("--cache-dir", default=str(REPO_ROOT / "data" / "cache" / "gdelt"),
+                    help="dossier où garder les zips téléchargés (relance sans "
+                         "retéléchargement) ; git-ignoré")
+    ap.add_argument("--no-cache", action="store_true",
+                    help="désactive le cache local des zips")
 
     # 1er passage : seulement --config, pour charger le YAML comme valeurs par
     # défaut ; 2e passage : les options explicites de la ligne de commande priment.
@@ -352,45 +425,66 @@ def main() -> None:
         ap.error(f"fichier de configuration introuvable : {cfg_path}")
     ap.set_defaults(**load_config(cfg_path))
     args = ap.parse_args()
+    # Affichage immédiat des lignes de progression, même redirigées (tee, fichier).
+    sys.stdout.reconfigure(line_buffering=True)
     if args.extracted_at is None:
         args.extracted_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     print(f"[CFG] {cfg_path} -> {args.days} jour(s) à partir du {args.start}")
 
-    out_base = Path(args.out)
+    # Vérifie le moteur Parquet AVANT de télécharger : sinon l'erreur
+    # n'apparaît qu'à l'écriture, après 30 min à 1 h de téléchargement.
+    try:
+        import pyarrow  # noqa: F401
+    except ImportError as exc:
+        sys.exit(f"[ERREUR] pyarrow est introuvable dans ce Python ({sys.executable}) : "
+                 f"{exc}.\n         Installer les dépendances avec ce même Python : "
+                 f"{sys.executable} -m pip install -r requirements.txt")
+
+    synthetic = args.offline
+    # Les données synthétiques sont écrites à part (<out>/synthetic/…, avec leur
+    # propre MANIFEST) : elles ne doivent jamais se mélanger aux vraies données
+    # ni écraser le MANIFEST ou l'échantillon du dernier run réel.
+    out_base = Path(args.out) / "synthetic" if synthetic else Path(args.out)
+    manifest_root = out_base if synthetic else REPO_ROOT
     raw_dir = out_base / "raw" / "gdelt"
     sample_dir = out_base / "sample"
-    repo_root = REPO_ROOT
+    cache_dir = None if args.no_cache else Path(args.cache_dir)
 
     # Débit public GDELT = 1 requête / 5 s -> RateLimiter(min_interval=5).
     limiter = net.RateLimiter(min_interval=5)
 
-    synthetic = args.offline
     source_url = "(synthétique)"
     lots_note = ""
-    if not args.offline:
-        try:
-            start = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
-            raw, ok, missing = fetch_days(start, args.days, limiter, args.limit)
-            source_url = (f"{len(ok)} lots ({ok[0]} -> {ok[-1]}), "
-                          f"{len(missing)} manquant(s)")
-            lots_note = f"{len(ok)} lots lus, {len(missing)} manquant(s). "
-            df = build_output(raw)
-        except Exception as exc:  # réseau coupé, quota, format inattendu
-            print(f"[WARN] flux GDELT injoignable ({exc.__cause__ or exc}). "
-                  f"Repli sur échantillon SYNTHÉTIQUE.")
-            synthetic = True
-            df = build_synthetic()
-    else:
+    if synthetic:
         df = build_synthetic()
+    else:
+        start = datetime.strptime(args.start, "%Y-%m-%d").replace(tzinfo=timezone.utc)
+        try:
+            raw, ok, missing, truncated = fetch_days(
+                start, args.days, limiter, args.limit, cache_dir)
+        except RuntimeError as exc:
+            # Aucun lot lisible : on échoue franchement plutôt que de livrer
+            # des données fabriquées à la place des vraies.
+            sys.exit(f"[ERREUR] {exc}. Vérifier la connexion réseau, ou lancer "
+                     f"avec --offline pour un échantillon synthétique.")
+        source_url = (f"{len(ok)} lots ({ok[0]} -> {ok[-1]}), "
+                      f"{len(missing)} manquant(s), {len(truncated)} tronqué(s)")
+        lots_note = (f"{len(ok)} lots lus, {len(missing)} manquant(s), "
+                     f"{len(truncated)} tronqué(s) à {args.limit} lignes. ")
+        df = build_output(raw)
 
-    writers.write_parquet_partitioned(df, raw_dir, ["year", "month", "day"],
-                                      max_rows_per_file=args.max_rows_per_file)
+    written = writers.write_parquet_partitioned(
+        df, raw_dir, ["year", "month", "day"], max_rows_per_file=args.max_rows_per_file)
     sample_dir.mkdir(parents=True, exist_ok=True)
     # Échantillon (contrat §1 : <= 1 000 lignes) tiré au hasard sur toute la
     # fenêtre, pas les 1 000 premières lignes (qui ne couvriraient que le 1er lot).
     # Graine fixe -> même échantillon à chaque run, trié pour rester lisible.
     sample = df.sample(n=min(1000, len(df)), random_state=42).sort_values("DATEADDED")
-    sample.to_parquet(sample_dir / "gdelt_sample.parquet", index=False)
+    sample_path = sample_dir / "gdelt_sample.parquet"
+    sample.to_parquet(sample_path, index=False)
+    # CSV avant le MANIFEST : le MANIFEST n'est écrit qu'une fois toutes les
+    # sorties produites, il ne décrit donc jamais un état incomplet.
+    csv_path = export_sample_csv(sample_path)
 
     dates = df["dateadded_utc"].dropna()
     notes = (
@@ -415,20 +509,31 @@ def main() -> None:
         partition_scheme="year/month/day",
         record_count=len(df),
         data_dir=raw_dir,
-        known_issues_count=6,
+        files=written,
+        known_issues_count=count_known_issues(),
         notes=notes,
     )
-    manifest.write_manifest(man, repo_root)
+    man_path = manifest.write_manifest(man, manifest_root)
 
     tag = "SYNTHÉTIQUE" if synthetic else "RÉEL"
     print(f"[OK · {tag}] {len(df)} événements -> {raw_dir}")
     print(f"     source   : {source_url}")
     print(f"     période  : {man['date_range']}")
     print(f"     fichiers : {man['file_count']}  |  octets : {man['total_bytes']}")
+    print(f"     sample   : {sample_path} (+ {csv_path.name})")
+    print(f"     manifest : {man_path}")
 
-    # Dernière étape, une fois le téléchargement global et le sample écrits.
-    csv_path = export_sample_csv(sample_dir / "gdelt_sample.parquet")
-    print(f"     sample CSV : {csv_path}")
+
+KNOWN_ISSUES = REPO_ROOT / "docs" / "known_issues.md"
+
+
+def count_known_issues(path: Path = KNOWN_ISSUES) -> int:
+    """Nombre de points documentés dans known_issues.md (un titre « ### » par
+    point), pour que le MANIFEST reste cohérent avec la documentation."""
+    if not path.exists():
+        return 0
+    return sum(1 for line in path.read_text(encoding="utf-8").splitlines()
+               if line.startswith("### "))
 
 
 def export_sample_csv(sample_path: Path) -> Path:

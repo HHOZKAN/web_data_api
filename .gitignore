@@ -10,3 +10,8 @@ data/raw/
 # Sorties de test, dépôt de référence du starter : pas du travail de l'équipe
 ingestion/sample_output/
 projet-fil-rouge-starter/
+# Cache local des zips GDELT téléchargés (relance sans retéléchargement)
+data/cache/
+
+# Sorties du mode --offline : données SYNTHÉTIQUES, jamais mélangées aux vraies
+data/synthetic/

@@ -1,10 +1,14 @@
-# Dépendances communes de l'étape M1 (Sourcing).
-# Les équipes ajoutent ce dont leur sujet a besoin (voir requirements par exemple).
-requests>=2.31
-pandas>=2.0
-pyarrow>=14.0        # écriture/lecture Parquet
-PyYAML>=6.0          # lecture de config/sources.yml
+# Dépendances de l'étape M1 (Sourcing) — sujet E · GDELT 2.0.
+# Python 3.11 ou plus récent (pandas 3 l'exige). Environnement testé : Python 3.14,
+# versions exactes dans requirements-lock.txt.
+#
+# Installer avec LE MÊME Python que celui qui lance le pipeline :
+#     python -m pip install -r requirements.txt
+requests>=2.31,<3
+pandas>=2.2,<4
+numpy>=1.26
+pyarrow>=14.0        # moteur Parquet : vérifié au démarrage du pipeline
+PyYAML>=6.0,<7       # lecture de config/sources.yml
 
-# Selon le sujet (décommenter au besoin) :
-# boto3>=1.34               # OpenAQ : archive S3 publique
-# google-cloud-bigquery>=3  # Hacker News / GH Archive / GDELT : amorçage BigQuery
+# Optionnel, uniquement pour l'amorçage de l'historique complet (non utilisé par le pipeline) :
+# google-cloud-bigquery>=3

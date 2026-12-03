@@ -19,4 +19,4 @@ gdelt:
   table: "events"          # seule la table events est ingérée (mentions / gkg : non implémentées)
   limit: 5000              # nb de lignes max lues par lot de 15 min
   max_rows_per_file: 30000 # taille max d'un part-0000N.parquet dans une partition
-  offline: false           # true = repli synthétique (pas d'accès réseau)
+  offline: false           # true = échantillon SYNTHÉTIQUE, écrit à part dans data/synthetic/

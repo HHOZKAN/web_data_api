@@ -71,15 +71,3 @@ def write_jsonl_gz(records: Iterable[dict], path: str | Path) -> int:
             f.write(json.dumps(rec, ensure_ascii=False) + "\n")
             n += 1
     return n
-
-
-def write_sample(df: pd.DataFrame, repo_root: str | Path, source: str, n: int = 1000) -> Path:
-    """Versionne un échantillon (<= n lignes) sous data/sample/<source>.parquet.
-
-    C'est ce que l'aval consulte pour vérifier la forme sans télécharger le lot.
-    """
-    repo_root = Path(repo_root)
-    out = repo_root / "data" / "sample" / f"{source}.parquet"
-    out.parent.mkdir(parents=True, exist_ok=True)
-    df.head(n).to_parquet(out, index=False)
-    return out

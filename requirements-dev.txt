@@ -1,0 +1,4 @@
+# Outils de développement (tests). Installer en plus de requirements.txt :
+#     python -m pip install -r requirements-dev.txt
+-r requirements.txt
+pytest>=8

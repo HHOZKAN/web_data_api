@@ -8,7 +8,7 @@ from __future__ import annotations
 import json
 import subprocess
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 
 def _git_commit(default: str = "unknown") -> str:
@@ -28,6 +28,12 @@ def _git_commit(default: str = "unknown") -> str:
 def _dir_stats(data_dir: Path) -> tuple[int, int]:
     """(file_count, total_bytes) des fichiers de données sous data_dir."""
     files = [p for p in data_dir.rglob("*") if p.is_file()]
+    return _files_stats(files)
+
+
+def _files_stats(files: Iterable[Path]) -> tuple[int, int]:
+    """(file_count, total_bytes) d'une liste explicite de fichiers."""
+    files = [Path(p) for p in files]
     return len(files), sum(p.stat().st_size for p in files)
 
 
@@ -41,14 +47,23 @@ def build_manifest(
     partition_scheme: str,
     record_count: int,
     data_dir: str | Path,
+    files: Iterable[str | Path] | None = None,
     schema_version: str = "1.0",
     known_issues_count: int = 0,
     notes: str = "",
 ) -> dict[str, Any]:
     """Assemble le dict du MANIFEST. `extracted_at_utc` est passé par l'appelant
-    (pas de Date.now caché : horodatage explicite et reproductible en test)."""
+    (pas de Date.now caché : horodatage explicite et reproductible en test).
+
+    Si `files` est fourni (liste des fichiers écrits par CE run), file_count et
+    total_bytes sont calculés sur ces seuls fichiers : des partitions laissées
+    par un run antérieur sur une autre fenêtre ne faussent pas le MANIFEST,
+    qui reste cohérent avec record_count. Sinon, repli sur tout data_dir."""
     data_dir = Path(data_dir)
-    file_count, total_bytes = _dir_stats(data_dir) if data_dir.exists() else (0, 0)
+    if files is not None:
+        file_count, total_bytes = _files_stats(files)
+    else:
+        file_count, total_bytes = _dir_stats(data_dir) if data_dir.exists() else (0, 0)
     return {
         "source": source,
         "subject_code": subject_code,
